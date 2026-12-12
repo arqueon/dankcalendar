@@ -218,3 +218,60 @@ func TestRetryWaitBudgetSpansPages(t *testing.T) {
 	require.LessOrEqual(t, p.retryWait, maxInlineRetryWait)
 	require.NotEmpty(t, *sleeps, "short retry was not exercised")
 }
+
+func TestDailyQuotaBackoffAndCauseInError(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	dailyErr := &googleapi.Error{
+		Code:    http.StatusTooManyRequests,
+		Message: "Quota exceeded for quota metric 'Queries' and limit 'Queries per day' of service 'tasks.googleapis.com'.",
+		Errors:  []googleapi.ErrorItem{{Reason: "rateLimitExceeded"}},
+	}
+	d, retry := readRetryDelay(dailyErr, 0, now)
+	require.True(t, retry)
+	require.Equal(t, dailyQuotaBackoff, d)
+
+	deferred := &deferredRetry{until: now.Add(time.Minute), now: func() time.Time { return now }, cause: dailyErr}
+	require.Contains(t, deferred.Error(), "Queries per day")
+	require.ErrorIs(t, deferred, dailyErr)
+}
+
+func TestTasksQuotaDoesNotBlockCalendarSync(t *testing.T) {
+	calServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"items":[{"id":"primary","summary":"Main","accessRole":"owner"}]}`))
+	}))
+	defer calServer.Close()
+
+	tasksCalls := 0
+	tasksServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tasksCalls++
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":{"code":429,"message":"Quota exceeded for quota metric 'Queries' and limit 'Queries per day' of service 'tasks.googleapis.com'.","errors":[{"reason":"rateLimitExceeded"}]}}`))
+	}))
+	defer tasksServer.Close()
+
+	svc, err := calendar.NewService(context.Background(), option.WithHTTPClient(calServer.Client()), option.WithEndpoint(calServer.URL+"/"))
+	require.NoError(t, err)
+	ts, err := gtasks.NewService(context.Background(), option.WithHTTPClient(tasksServer.Client()), option.WithEndpoint(tasksServer.URL+"/"))
+	require.NoError(t, err)
+
+	calGate, _ := fakeQuota()
+	tasksGate, _ := fakeQuota()
+	p := &Provider{
+		account:    cal.Account{ID: "user@example.com"},
+		svc:        svc,
+		tasksSvc:   ts,
+		quota:      calGate,
+		tasksQuota: tasksGate,
+	}
+
+	cals, err := p.ListCalendars(context.Background())
+	require.NoError(t, err)
+	require.Len(t, cals, 1)
+	require.Equal(t, "Main", cals[0].Name)
+	require.Equal(t, 1, tasksCalls, "daily quota should defer after first attempt")
+	require.Empty(t, p.Notices(), "quota limit should not report Tasks API as disabled")
+	// Calendar gate must remain unblocked so event sync can proceed.
+	require.NoError(t, p.waitQuota(context.Background()))
+}

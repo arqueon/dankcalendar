@@ -25,14 +25,16 @@ import (
 const maxPageSize = 2500
 
 type Provider struct {
-	account   cal.Account
-	svc       *calendar.Service
-	tasksSvc  *gtasks.Service
-	notices   []string
-	quotaOnce sync.Once
-	quota     *quotaGate
-	retryMu   sync.Mutex
-	retryWait time.Duration
+	account        cal.Account
+	svc            *calendar.Service
+	tasksSvc       *gtasks.Service
+	notices        []string
+	quotaOnce      sync.Once
+	quota          *quotaGate
+	tasksQuotaOnce sync.Once
+	tasksQuota     *quotaGate
+	retryMu        sync.Mutex
+	retryWait      time.Duration
 }
 
 func (p *Provider) Notices() []string { return p.notices }
@@ -81,6 +83,9 @@ func (p *Provider) ListCalendars(ctx context.Context) ([]cal.Calendar, error) {
 	case taskErr != nil && isOptionalServiceUnavailable(taskErr):
 		p.notices = append(p.notices, cal.NoticeTasksUnavailable)
 		log.Warnf("account %s: Google Tasks unavailable, syncing calendars only: %v", p.account.ID, taskErr)
+		return cals, nil
+	case taskErr != nil && quotaLimited(taskErr):
+		log.Warnf("account %s: Google Tasks quota limited, syncing calendars only: %v", p.account.ID, taskErr)
 		return cals, nil
 	case taskErr != nil:
 		return nil, fmt.Errorf("list google task lists: %w", classifyAuthErr(taskErr))

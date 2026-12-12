@@ -7,6 +7,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -15,12 +16,14 @@ import (
 
 // Google Calendar currently allows 600 requests/minute per user/project.
 // Pace each account at 240/minute, with headroom for another desktop.
-// Calendar and Tasks share this conservative local gate.
+// Calendar and Tasks each get their own conservative local gate so a Tasks
+// quota outage does not block Calendar sync.
 // https://developers.google.com/workspace/calendar/api/guides/quota
 const quotaUnitsPerSecond = 4
 const maxReadRetries = 5
 const maxInlineDelay = 2 * time.Second
 const maxInlineRetryWait = 5 * time.Second
+const dailyQuotaBackoff = 15 * time.Minute
 
 // Providers are short-lived (sync, IPC and RSVP each build their own). Keep
 // account budgets and server cooldowns for the lifetime of this process.
@@ -41,6 +44,9 @@ type deferredRetry struct {
 }
 
 func (e *deferredRetry) Error() string {
+	if e.cause != nil {
+		return fmt.Sprintf("Google API retry deferred for %s: %v", e.RetryAfter(), e.cause)
+	}
 	return fmt.Sprintf("Google API retry deferred for %s", e.RetryAfter())
 }
 func (e *deferredRetry) Unwrap() error             { return e.cause }
@@ -133,6 +139,23 @@ func quotaLimited(err error) bool {
 	return false
 }
 
+func isDailyQuotaExceeded(err error) bool {
+	if !quotaLimited(err) {
+		return false
+	}
+	var e *googleapi.Error
+	if !errors.As(err, &e) {
+		return false
+	}
+	for _, detail := range e.Errors {
+		if detail.Reason == "dailyLimitExceeded" {
+			return true
+		}
+	}
+	msg := strings.ToLower(e.Message)
+	return strings.Contains(msg, "per day") || strings.Contains(msg, "defaultperdayperproject")
+}
+
 func readRetryDelay(err error, attempt int, now time.Time) (time.Duration, bool) {
 	var e *googleapi.Error
 	if !errors.As(err, &e) {
@@ -143,6 +166,9 @@ func readRetryDelay(err error, attempt int, now time.Time) (time.Duration, bool)
 		return 0, false
 	}
 	delay := time.Second * time.Duration(1<<min(attempt, 6))
+	if isDailyQuotaExceeded(err) {
+		delay = max(delay, dailyQuotaBackoff)
+	}
 	// Google's Retry-After is a lower bound, including HTTP-date values.
 	if seconds, err := strconv.ParseInt(e.Header.Get("Retry-After"), 10, 32); err == nil && seconds > 0 {
 		delay = max(delay, time.Duration(seconds)*time.Second)
@@ -155,9 +181,16 @@ func readRetryDelay(err error, attempt int, now time.Time) (time.Duration, bool)
 // Retry only reads, preserving pages already fetched in the current cycle.
 // Mutations are paced but not replayed: inserts must not create duplicates.
 func googleCall[T any](ctx context.Context, p *Provider, read bool, call func() (*T, error)) (*T, error) {
-	q := p.quotaGate()
+	return googleCallWithGate(ctx, p, p.quotaGate(), read, call)
+}
+
+func googleTasksCall[T any](ctx context.Context, p *Provider, read bool, call func() (*T, error)) (*T, error) {
+	return googleCallWithGate(ctx, p, p.tasksQuotaGate(), read, call)
+}
+
+func googleCallWithGate[T any](ctx context.Context, p *Provider, q *quotaGate, read bool, call func() (*T, error)) (*T, error) {
 	for attempt := 0; ; attempt++ {
-		if err := p.waitQuota(ctx); err != nil {
+		if err := p.waitQuotaOn(ctx, q); err != nil {
 			return nil, err
 		}
 		result, err := call()
@@ -186,10 +219,32 @@ func (p *Provider) quotaGate() *quotaGate {
 	return p.quota
 }
 
+func (p *Provider) tasksQuotaGate() *quotaGate {
+	p.tasksQuotaOnce.Do(func() {
+		if p.tasksQuota != nil {
+			return
+		}
+		if p.quota != nil && p.account.ID == "" {
+			p.tasksQuota = p.quota
+			return
+		}
+		if p.account.ID == "" {
+			p.tasksQuota = newQuotaGate()
+			return
+		}
+		p.tasksQuota = accountQuota(p.account.ID + ":tasks")
+	})
+	return p.tasksQuota
+}
+
 // One provider spans an entire sync cycle (all calendars and pages). Limit
 // cumulative inline retry sleep for that cycle, not separately for each page.
 func (p *Provider) waitQuota(ctx context.Context) error {
-	return p.quotaGate().wait(ctx, 1, func(delay time.Duration) bool {
+	return p.waitQuotaOn(ctx, p.quotaGate())
+}
+
+func (p *Provider) waitQuotaOn(ctx context.Context, q *quotaGate) error {
+	return q.wait(ctx, 1, func(delay time.Duration) bool {
 		p.retryMu.Lock()
 		defer p.retryMu.Unlock()
 		if delay > maxInlineRetryWait-p.retryWait {
